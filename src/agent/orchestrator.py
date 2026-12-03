@@ -10,6 +10,7 @@ from typing import Any, Protocol, TypeVar
 from openai import AsyncOpenAI
 
 from config.settings import Settings, settings
+from projectops_mcp.client import MCPClient, StdioMCPClient
 from retrieval.adapters import KnowledgeGraphReader, RAGReader
 
 from .graph import (
@@ -148,9 +149,11 @@ class AgentOrchestrator:
         knowledge_graph_reader: KnowledgeGraphReader,
         *,
         llm_client: ChatClient | None = None,
+        mcp_client: MCPClient | None = None,
         configuration: Settings = settings,
     ) -> "AgentOrchestrator":
         """Construct the centralized LLM agent with its read-only retrieval adapters."""
+        mcp_client_owned = False
         if llm_client is None:
             if configuration.llm_provider.casefold() != "openai":
                 raise ValueError(f"Unsupported LLM provider: {configuration.llm_provider}")
@@ -161,13 +164,25 @@ class AgentOrchestrator:
             )
             llm_client = AsyncOpenAI(api_key=api_key or None)
 
+        if mcp_client is None and configuration.mcp_server_command:
+            mcp_client = StdioMCPClient(
+                command=configuration.mcp_server_command,
+                args=configuration.mcp_server_args,
+            )
+            mcp_client_owned = True
+        else:
+            mcp_client_owned = False
+
         graph = build_informational_agent_graph(
             llm_client=llm_client,
             rag_reader=rag_reader,
             knowledge_graph_reader=knowledge_graph_reader,
             model=configuration.llm_model,
+            mcp_client=mcp_client,
         )
         resources = (llm_client, rag_reader, knowledge_graph_reader)
+        if mcp_client is not None and mcp_client_owned:
+            resources = (*resources, mcp_client)
         return cls(graph, resources=resources)
 
     def invoke(self, user_input: str) -> str:

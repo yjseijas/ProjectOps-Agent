@@ -72,6 +72,111 @@ class _KnowledgeGraphReader:
         return self.technologies if project_id == "atlas" else []
 
 
+class _FakeMCPClient:
+    def __init__(self) -> None:
+        self.connected = False
+        self.closed = False
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.result: dict[str, object] | None = None
+        self.results: dict[str, list[dict[str, object]]] = {}
+        self.transport_exception: Exception | None = None
+        self.cancelled: asyncio.CancelledError | None = None
+        self.tools = [
+            {
+                "name": "assign_work_item",
+                "description": "Assign an existing Atlas work item.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {"type": "string"},
+                        "work_item_id": {"type": "string"},
+                        "assignee_id": {"type": "string"},
+                    },
+                    "required": ["project_id", "work_item_id", "assignee_id"],
+                },
+            },
+            {
+                "name": "update_work_item_status",
+                "description": "Update an existing Atlas work item status.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {"type": "string"},
+                        "work_item_id": {"type": "string"},
+                        "status": {"type": "string"},
+                    },
+                    "required": ["project_id", "work_item_id", "status"],
+                },
+            },
+            {
+                "name": "create_work_item",
+                "description": "Create an Atlas work item.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "description": {"type": "string"},
+                        "status": {"type": "string"},
+                    },
+                    "required": ["project_id", "title", "description"],
+                },
+            },
+        ]
+
+    async def connect(self) -> None:
+        self.connected = True
+
+    async def list_tools(self) -> list[dict[str, object]]:
+        return self.tools
+
+    async def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+        self.calls.append((name, arguments))
+        if self.cancelled is not None:
+            raise self.cancelled
+        if self.transport_exception is not None:
+            raise self.transport_exception
+        named_results = self.results.get(name)
+        if named_results:
+            return named_results.pop(0)
+        if self.result is not None:
+            return self.result
+        if name == "assign_work_item":
+            structured: dict[str, object] = {
+                "status": "success",
+                "work_item_id": "PBI-102",
+                "assignee_id": "alice",
+                "message": "Work item assigned successfully.",
+            }
+        elif name == "update_work_item_status":
+            structured = {
+                "status": "success",
+                "work_item_id": "PBI-102",
+                "new_status": "In Progress",
+                "message": "Work item status updated successfully.",
+            }
+        else:
+            structured = {
+                "status": "success",
+                "work_item_id": "PBI-102",
+                "title": "Upgrade Angular",
+                "message": "Work item created successfully.",
+            }
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": dumps(structured),
+                }
+            ],
+            "structured_content": structured,
+            "is_error": False,
+        }
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 def _response(content: str | None = None, *tool_calls: object) -> object:
     return SimpleNamespace(
         choices=[
@@ -94,9 +199,17 @@ def agent_factory():
     agents: list[AgentOrchestrator] = []
 
     def create_agent(
-        rag: _RAGReader, graph: _KnowledgeGraphReader, llm: _FakeLLM
+        rag: _RAGReader,
+        graph: _KnowledgeGraphReader,
+        llm: _FakeLLM,
+        mcp: _FakeMCPClient | None = None,
     ) -> AgentOrchestrator:
-        agent = AgentOrchestrator.from_readers(rag, graph, llm_client=llm)
+        agent = AgentOrchestrator.from_readers(
+            rag,
+            graph,
+            llm_client=llm,
+            mcp_client=mcp,
+        )
         agents.append(agent)
         return agent
 
@@ -138,6 +251,171 @@ def test_llm_selects_rag_and_graph_generates_final_response(agent_factory) -> No
         "tool_call_id": "rag-call",
         "content": dumps(rag.documents),
     }
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "call_id"),
+    [
+        (
+            "assign_work_item",
+            {
+                "project_id": "atlas",
+                "work_item_id": "PBI-102",
+                "assignee_id": "alice",
+            },
+            "assign-call",
+        ),
+        (
+            "update_work_item_status",
+            {
+                "project_id": "atlas",
+                "work_item_id": "PBI-102",
+                "status": "In Progress",
+            },
+            "status-call",
+        ),
+        (
+            "create_work_item",
+            {
+                "project_id": "atlas",
+                "title": "Upgrade Angular",
+                "description": "Modernize the Atlas frontend.",
+                "status": "Backlog",
+            },
+            "create-call",
+        ),
+    ],
+)
+def test_llm_selects_mcp_action_and_returns_result(
+    agent_factory,
+    tool_name: str,
+    arguments: dict[str, object],
+    call_id: str,
+) -> None:
+    rag = _RAGReader()
+    graph = _KnowledgeGraphReader()
+    mcp = _FakeMCPClient()
+    llm = _FakeLLM(
+        _response(None, _tool_call(tool_name, arguments, call_id)),
+    )
+
+    result = agent_factory(rag, graph, llm, mcp).invoke("Perform the requested Atlas action.")
+
+    if tool_name == "assign_work_item":
+        assert result == "Success: Work item PBI-102 was assigned to alice."
+    elif tool_name == "update_work_item_status":
+        assert result == "Success: Work item PBI-102 status was updated to In Progress."
+    else:
+        assert result == "Success: Work item PBI-102 'Upgrade Angular' was created."
+    assert mcp.connected
+    assert mcp.calls == [(tool_name, arguments)]
+    assert rag.calls == []
+    assert graph.calls == []
+    tool_names = [
+        tool["function"]["name"]
+        for tool in llm.requests[0]["tools"]  # type: ignore[index]
+    ]
+    assert set(tool_names) >= {
+        "search_documents",
+        "get_project",
+        "get_work_item",
+        "list_project_technologies",
+        "assign_work_item",
+        "update_work_item_status",
+        "create_work_item",
+    }
+
+
+@pytest.mark.parametrize(
+    ("tool_result", "expected"),
+    [
+        (
+            {
+                "structured_content": {
+                    "status": "failure",
+                    "work_item_id": "PBI-102",
+                    "message": "Assignee person not found.",
+                },
+                "is_error": False,
+            },
+            "Failure: assign_work_item failed. Assignee person not found.",
+        ),
+        (
+            {
+                "structured_content": {
+                    "status": "success",
+                    "work_item_id": "PBI-102",
+                    "assignee_id": "alice",
+                    "message": "Work item assigned successfully.",
+                },
+                "is_error": True,
+            },
+            "Error: MCP tool 'assign_work_item' reported an error; "
+            "the action outcome could not be confirmed.",
+        ),
+        (
+            {"structured_content": None, "is_error": False},
+            "Unconfirmed: MCP tool 'assign_work_item' returned missing or malformed "
+            "structured content; the action outcome could not be confirmed.",
+        ),
+    ],
+)
+def test_action_failure_error_or_malformed_result_never_reports_success(
+    agent_factory,
+    tool_result: dict[str, object],
+    expected: str,
+) -> None:
+    rag = _RAGReader()
+    graph = _KnowledgeGraphReader()
+    mcp = _FakeMCPClient()
+    mcp.result = tool_result
+    llm = _FakeLLM(
+        _response(
+            None,
+            _tool_call(
+                "assign_work_item",
+                {
+                    "project_id": "atlas",
+                    "work_item_id": "PBI-102",
+                    "assignee_id": "alice",
+                },
+                "assign-call",
+            ),
+        ),
+    )
+
+    result = agent_factory(rag, graph, llm, mcp).invoke("Assign PBI-102.")
+
+    assert result == expected
+    assert "Success:" not in result
+
+
+def test_transport_exception_reports_unconfirmed_action(agent_factory) -> None:
+    rag = _RAGReader()
+    graph = _KnowledgeGraphReader()
+    mcp = _FakeMCPClient()
+    mcp.transport_exception = RuntimeError("transport unavailable")
+    llm = _FakeLLM(
+        _response(
+            None,
+            _tool_call(
+                "assign_work_item",
+                {
+                    "project_id": "atlas",
+                    "work_item_id": "PBI-102",
+                    "assignee_id": "alice",
+                },
+                "assign-call",
+            ),
+        ),
+    )
+
+    result = agent_factory(rag, graph, llm, mcp).invoke("Assign PBI-102.")
+
+    assert result == (
+        "Error: MCP tool 'assign_work_item' encountered an error; "
+        "the action outcome could not be confirmed."
+    )
 
 
 def test_llm_selects_knowledge_graph_and_graph_generates_final_response(agent_factory) -> None:

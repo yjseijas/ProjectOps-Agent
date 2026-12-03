@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     qdrant_collection: str = "project-documents"
 
     mcp_server_command: str | None = None
-    mcp_server_args: str | None = None
+    mcp_server_args: list[str] | None = None
 
 
 settings = Settings()
