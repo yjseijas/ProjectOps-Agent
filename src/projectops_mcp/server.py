@@ -1,7 +1,15 @@
 """Independently runnable MCP server for ProjectOps action tools."""
 
-from typing import Literal
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
+from typing import Any
 
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import Tool
+
+from projectops_mcp.schemas import ACTION_TOOL_SCHEMAS
 from projectops_mcp.tools import (
     assign_work_item,
     create_work_item,
@@ -9,71 +17,51 @@ from projectops_mcp.tools import (
 )
 
 
-def create_server():
-    """Create the MCP server and register the existing action implementations."""
-    from mcp.server.fastmcp import FastMCP
+def create_server() -> Server[Any, Any]:
+    """Create an MCP server exposing the catalogued action tools."""
+    server: Server[Any, Any] = Server("ProjectOps Actions")
+    action_handlers: dict[str, Callable[[Mapping[str, object]], Awaitable[dict[str, object]]]] = {
+        "assign_work_item": assign_work_item,
+        "update_work_item_status": update_work_item_status,
+        "create_work_item": create_work_item,
+    }
 
-    server = FastMCP("ProjectOps Actions")
+    if set(action_handlers) != set(ACTION_TOOL_SCHEMAS):
+        raise RuntimeError("MCP action handlers and schemas must define the same tools.")
 
-    @server.tool(
-        name="assign_work_item",
-        description="Assign an existing Atlas work item to an existing person.",
-    )
-    async def assign_work_item_tool(
-        project_id: str,
-        work_item_id: str,
-        assignee_id: str,
-    ) -> dict[str, object]:
-        return await assign_work_item(
-            {
-                "project_id": project_id,
-                "work_item_id": work_item_id,
-                "assignee_id": assignee_id,
-            }
-        )
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        return [
+            Tool(
+                name=name,
+                description=metadata["description"],
+                inputSchema=deepcopy(metadata["input_schema"]),
+            )
+            for name, metadata in ACTION_TOOL_SCHEMAS.items()
+        ]
 
-    @server.tool(
-        name="update_work_item_status",
-        description="Update the status of an existing Atlas work item.",
-    )
-    async def update_work_item_status_tool(
-        project_id: str,
-        work_item_id: str,
-        status: Literal["Backlog", "In Progress", "Done", "Blocked"],
-    ) -> dict[str, object]:
-        return await update_work_item_status(
-            {
-                "project_id": project_id,
-                "work_item_id": work_item_id,
-                "status": status,
-            }
-        )
-
-    @server.tool(
-        name="create_work_item",
-        description="Create an Atlas work item, optionally with an initial status.",
-    )
-    async def create_work_item_tool(
-        project_id: str,
-        title: str,
-        description: str,
-        status: Literal["Backlog", "In Progress", "Done", "Blocked"] = "Backlog",
-    ) -> dict[str, object]:
-        return await create_work_item(
-            {
-                "project_id": project_id,
-                "title": title,
-                "description": description,
-                "status": status,
-            }
-        )
+    @server.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        handler = action_handlers.get(name)
+        if handler is None:
+            raise ValueError(f"Unknown ProjectOps action tool: {name}")
+        return await handler(arguments)
 
     return server
 
 
+async def _run_server(server: Server[Any, Any]) -> None:
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options(),
+        )
+
+
 def main() -> None:
     """Run the action server over stdio."""
-    create_server().run(transport="stdio")
+    asyncio.run(_run_server(create_server()))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,19 @@
 """JSON Schema definitions for ProjectOps MCP action tools."""
 
-ACTION_TOOL_SCHEMAS: dict[str, dict[str, dict[str, object]]] = {
+from typing import TypedDict
+
+
+class ActionToolSchema(TypedDict):
+    """Authoritative MCP metadata and validation schemas for one action tool."""
+
+    description: str
+    input_schema: dict[str, object]
+    output_schema: dict[str, object]
+
+
+ACTION_TOOL_SCHEMAS: dict[str, ActionToolSchema] = {
     "assign_work_item": {
+        "description": "Assign an existing Atlas work item to an existing person.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -25,6 +37,7 @@ ACTION_TOOL_SCHEMAS: dict[str, dict[str, dict[str, object]]] = {
         },
     },
     "update_work_item_status": {
+        "description": "Update the status of an existing Atlas work item.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -54,6 +67,7 @@ ACTION_TOOL_SCHEMAS: dict[str, dict[str, dict[str, object]]] = {
         },
     },
     "create_work_item": {
+        "description": "Create an Atlas work item, optionally with an initial status.",
         "input_schema": {
             "type": "object",
             "properties": {
