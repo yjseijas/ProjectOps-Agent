@@ -100,7 +100,7 @@
 ### Implementation for User Story 3
 
 - [X] T025 [US3] Implement runtime MCP tool discovery and metadata exposure, including tool names, descriptions, and input schemas, in `src/projectops_mcp/server.py` and `src/projectops_mcp/schemas.py`
-- [ ] T026 [US3] Ensure the LangGraph agent can dynamically incorporate newly discovered MCP tools into its available tool set without modifying agent decision logic in `src/agent/orchestrator.py` and `src/agent/graph.py`
+- [X] T026 [US3] Ensure the LangGraph agent can dynamically incorporate newly discovered MCP tools into its available tool set without modifying agent decision logic in `src/agent/orchestrator.py` and `src/agent/graph.py`
 
 **Checkpoint**: User Story 3 should be independently validated by dynamic tool discovery.
 

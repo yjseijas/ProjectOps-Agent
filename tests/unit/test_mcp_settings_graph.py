@@ -1,4 +1,6 @@
 import asyncio
+from copy import deepcopy
+from inspect import getclosurevars
 from json import dumps
 from types import SimpleNamespace
 
@@ -287,6 +289,438 @@ async def test_mcp_discovery_failure_allows_retry() -> None:
     result = await graph.ainvoke({"user_input": "second"})
     assert result["response"] == "retry response"
     assert mcp.connect_attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_discovered_mcp_tool_is_exposed_and_dispatched_across_graph_cycles() -> None:
+    class _Completions:
+        def __init__(self) -> None:
+            self.requests: list[dict[str, object]] = []
+            self.responses = [
+                _tool_response(
+                    {
+                        "id": "rag-call",
+                        "name": "search_documents",
+                        "arguments": {"query": "Find the deployment guide."},
+                    }
+                ),
+                _tool_response(
+                    {
+                        "id": "custom-call",
+                        "name": "synthetic_review_tool",
+                        "arguments": {"workspace_id": "atlas"},
+                    }
+                ),
+            ]
+
+        async def create(self, **request: object) -> object:
+            self.requests.append(request)
+            return self.responses.pop(0)
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=_Completions())
+
+    class _MCP:
+        def __init__(self) -> None:
+            self.list_tools_calls = 0
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def connect(self) -> None:
+            return None
+
+        async def list_tools(self) -> list[dict[str, object]]:
+            self.list_tools_calls += 1
+            return [
+                {
+                    "name": "synthetic_review_tool",
+                    "description": "Review a workspace using the external service.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"workspace_id": {"type": "string"}},
+                        "required": ["workspace_id"],
+                        "additionalProperties": False,
+                    },
+                }
+            ]
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, object],
+        ) -> dict[str, object]:
+            self.calls.append((name, arguments))
+            return {
+                "structured_content": {"status": "success", "message": "Reviewed."},
+                "is_error": False,
+            }
+
+    llm = _LLM()
+    mcp = _MCP()
+    graph = build_informational_agent_graph(
+        llm_client=llm,  # type: ignore[arg-type]
+        rag_reader=_RAG(),  # type: ignore[arg-type]
+        knowledge_graph_reader=_Graph(),  # type: ignore[arg-type]
+        model="test",
+        mcp_client=mcp,  # type: ignore[arg-type]
+    )
+
+    await graph.ainvoke({"user_input": "Find the guide and review the workspace."})
+
+    def custom_definition(request: dict[str, object]) -> dict[str, object]:
+        tools = request["tools"]
+        assert isinstance(tools, list)
+        definition = next(
+            tool["function"]
+            for tool in tools
+            if tool["function"]["name"] == "synthetic_review_tool"
+        )
+        assert isinstance(definition, dict)
+        return definition
+
+    first_definition = custom_definition(llm.chat.completions.requests[0])
+    second_definition = custom_definition(llm.chat.completions.requests[1])
+    assert first_definition["description"] == ("Review a workspace using the external service.")
+    assert first_definition["parameters"] == {
+        "type": "object",
+        "properties": {"workspace_id": {"type": "string"}},
+        "required": ["workspace_id"],
+        "additionalProperties": False,
+    }
+    assert second_definition == first_definition
+    assert mcp.list_tools_calls == 1
+    assert mcp.calls == [("synthetic_review_tool", {"workspace_id": "atlas"})]
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_snapshot_refreshes_between_requests_and_drops_removed_tools() -> None:
+    class _Completions:
+        def __init__(self) -> None:
+            self.requests: list[dict[str, object]] = []
+            self.responses = [
+                _tool_response(
+                    {
+                        "id": "first-call",
+                        "name": "first_dynamic_tool",
+                        "arguments": {"value": "first"},
+                    }
+                ),
+                _tool_response(
+                    {
+                        "id": "second-call",
+                        "name": "second_dynamic_tool",
+                        "arguments": {"value": "second"},
+                    }
+                ),
+                _tool_response(
+                    {
+                        "id": "removed-call",
+                        "name": "first_dynamic_tool",
+                        "arguments": {"value": "removed"},
+                    }
+                ),
+            ]
+
+        async def create(self, **request: object) -> object:
+            self.requests.append(request)
+            return self.responses.pop(0)
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=_Completions())
+
+    class _MCP:
+        def __init__(self) -> None:
+            self.tools = [
+                {
+                    "name": "first_dynamic_tool",
+                    "description": "First discovered tool.",
+                    "inputSchema": {"type": "object"},
+                }
+            ]
+            self.list_tools_calls = 0
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def connect(self) -> None:
+            return None
+
+        async def list_tools(self) -> list[dict[str, object]]:
+            self.list_tools_calls += 1
+            return list(self.tools)
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, object],
+        ) -> dict[str, object]:
+            self.calls.append((name, arguments))
+            return {
+                "structured_content": {"status": "success", "message": "Completed."},
+                "is_error": False,
+            }
+
+    llm = _LLM()
+    mcp = _MCP()
+    graph = build_informational_agent_graph(
+        llm_client=llm,  # type: ignore[arg-type]
+        rag_reader=_RAG(),  # type: ignore[arg-type]
+        knowledge_graph_reader=_Graph(),  # type: ignore[arg-type]
+        model="test",
+        mcp_client=mcp,  # type: ignore[arg-type]
+    )
+
+    await graph.ainvoke({"user_input": "Call the first tool."})
+    mcp.tools = [
+        {
+            "name": "second_dynamic_tool",
+            "description": "Second discovered tool.",
+            "inputSchema": {"type": "object"},
+        }
+    ]
+    await graph.ainvoke({"user_input": "Call the second tool."})
+
+    with pytest.raises(RuntimeError, match="unavailable tool: first_dynamic_tool"):
+        await graph.ainvoke({"user_input": "Try the removed tool."})
+
+    def discovered_names(request: dict[str, object]) -> set[str]:
+        tools = request["tools"]
+        assert isinstance(tools, list)
+        return {
+            tool["function"]["name"]
+            for tool in tools
+            if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+        }
+
+    request_names = [discovered_names(request) for request in llm.chat.completions.requests]
+    assert "first_dynamic_tool" in request_names[0]
+    assert "second_dynamic_tool" not in request_names[0]
+    assert "second_dynamic_tool" in request_names[1]
+    assert "first_dynamic_tool" not in request_names[1]
+    assert "first_dynamic_tool" not in request_names[2]
+    assert "second_dynamic_tool" in request_names[2]
+    assert mcp.list_tools_calls == 3
+    assert mcp.calls == [
+        ("first_dynamic_tool", {"value": "first"}),
+        ("second_dynamic_tool", {"value": "second"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_invalid_mcp_schema_does_not_replace_or_expose_tool_snapshot() -> None:
+    class _Completions:
+        def __init__(self) -> None:
+            self.requests: list[dict[str, object]] = []
+
+        async def create(self, **request: object) -> object:
+            self.requests.append(request)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(message=SimpleNamespace(content="Ready.", tool_calls=None))
+                ]
+            )
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=_Completions())
+
+    class _MCP:
+        def __init__(self) -> None:
+            self.tools = [
+                {
+                    "name": "known_valid_tool",
+                    "description": "A previously validated tool.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"value": {"type": "string"}},
+                        "required": ["value"],
+                        "additionalProperties": False,
+                    },
+                }
+            ]
+            self.calls: list[str] = []
+
+        async def connect(self) -> None:
+            return None
+
+        async def list_tools(self) -> list[dict[str, object]]:
+            return self.tools
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, object],
+        ) -> dict[str, object]:
+            self.calls.append(name)
+            raise AssertionError(f"Unexpected dispatch to {name}: {arguments}")
+
+    llm = _LLM()
+    mcp = _MCP()
+    graph = build_informational_agent_graph(
+        llm_client=llm,  # type: ignore[arg-type]
+        rag_reader=_RAG(),  # type: ignore[arg-type]
+        knowledge_graph_reader=_Graph(),  # type: ignore[arg-type]
+        model="test",
+        mcp_client=mcp,  # type: ignore[arg-type]
+    )
+
+    await graph.ainvoke({"user_input": "Use the known tool."})
+
+    def cached_snapshot() -> tuple[list[dict[str, object]], set[str]]:
+        agent_node = graph.nodes["agent"].bound.afunc
+        assert agent_node is not None
+        discover_tools = getclosurevars(agent_node).nonlocals["discover_mcp_tools"]
+        cache = getclosurevars(discover_tools).nonlocals
+        return deepcopy(cache["mcp_tools"]), set(cache["mcp_names"])
+
+    previous_definitions, previous_names = cached_snapshot()
+    assert previous_definitions == [
+        {
+            "name": "known_valid_tool",
+            "description": "A previously validated tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            },
+        }
+    ]
+    assert previous_names == {"known_valid_tool"}
+
+    mcp.tools = [
+        {
+            "name": "partial_candidate_tool",
+            "description": "Must not be partially accepted.",
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "malformed_schema_tool",
+            "description": "Has malformed nested JSON Schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": "not-an-object",
+            },
+        },
+    ]
+
+    with pytest.raises(RuntimeError, match="invalid tool metadata"):
+        await graph.ainvoke({"user_input": "Use the newly discovered tools."})
+
+    current_definitions, current_names = cached_snapshot()
+    assert current_definitions == previous_definitions
+    assert current_names == previous_names
+    assert len(llm.chat.completions.requests) == 1
+    assert mcp.calls == []
+    initial_tools = llm.chat.completions.requests[0]["tools"]
+    assert isinstance(initial_tools, list)
+    exposed_tool_names = {
+        tool["function"]["name"]
+        for tool in initial_tools
+        if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    }
+    assert "known_valid_tool" in exposed_tool_names
+    assert "partial_candidate_tool" not in exposed_tool_names
+    assert "malformed_schema_tool" not in exposed_tool_names
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_keep_their_discovered_mcp_tool_snapshots() -> None:
+    class _Completions:
+        def __init__(self) -> None:
+            self.requests: dict[str, dict[str, object]] = {}
+
+        async def create(self, **request: object) -> object:
+            messages = request["messages"]
+            assert isinstance(messages, list)
+            user_input = messages[-1]["content"]
+            assert isinstance(user_input, str)
+            tool_name = f"{user_input.replace(' ', '_')}_tool"
+            self.requests[user_input] = request
+            return _tool_response(
+                {
+                    "id": f"{user_input}-call",
+                    "name": tool_name,
+                    "arguments": {"request": user_input},
+                }
+            )
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.chat = SimpleNamespace(completions=_Completions())
+
+    class _MCP:
+        def __init__(self) -> None:
+            self.list_tools_calls = 0
+            self.calls: list[tuple[str, dict[str, object]]] = []
+            self.tool_lists = [
+                [
+                    {
+                        "name": "request_one_tool",
+                        "description": "First concurrent request tool.",
+                        "inputSchema": {"type": "object"},
+                    }
+                ],
+                [
+                    {
+                        "name": "request_two_tool",
+                        "description": "Second concurrent request tool.",
+                        "inputSchema": {"type": "object"},
+                    }
+                ],
+            ]
+
+        async def connect(self) -> None:
+            await asyncio.sleep(0)
+
+        async def list_tools(self) -> list[dict[str, object]]:
+            index = self.list_tools_calls
+            self.list_tools_calls += 1
+            await asyncio.sleep(0)
+            return self.tool_lists[index]
+
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, object],
+        ) -> dict[str, object]:
+            self.calls.append((name, arguments))
+            return {
+                "structured_content": {"status": "success", "message": "Completed."},
+                "is_error": False,
+            }
+
+    llm = _LLM()
+    mcp = _MCP()
+    graph = build_informational_agent_graph(
+        llm_client=llm,  # type: ignore[arg-type]
+        rag_reader=_RAG(),  # type: ignore[arg-type]
+        knowledge_graph_reader=_Graph(),  # type: ignore[arg-type]
+        model="test",
+        mcp_client=mcp,  # type: ignore[arg-type]
+    )
+
+    await asyncio.gather(
+        graph.ainvoke({"user_input": "request one"}),
+        graph.ainvoke({"user_input": "request two"}),
+    )
+
+    for user_input, expected_tool in (
+        ("request one", "request_one_tool"),
+        ("request two", "request_two_tool"),
+    ):
+        tools = llm.chat.completions.requests[user_input]["tools"]
+        assert isinstance(tools, list)
+        assert expected_tool in {
+            tool["function"]["name"]
+            for tool in tools
+            if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+        }
+
+    assert mcp.list_tools_calls == 2
+    assert set(name for name, _ in mcp.calls) == {
+        "request_one_tool",
+        "request_two_tool",
+    }
 
 
 class _RAG:

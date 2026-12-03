@@ -2,9 +2,12 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from json import dumps, loads
 from typing import Any, Protocol, TypedDict
 
+from jsonschema import validators
+from jsonschema.exceptions import SchemaError
 from langgraph.graph import END, START, StateGraph
 
 from projectops_mcp.client import MCPClient, MCPToolDefinition
@@ -21,6 +24,9 @@ class AgentState(TypedDict, total=False):
     messages: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, str]]
     response: str
+    mcp_tool_definitions: list[MCPToolDefinition]
+    mcp_tool_names: list[str]
+    mcp_tool_discovery_complete: bool
     mcp_action_outcomes: list["MCPActionOutcome"]
     informational_results: list["InformationalResult"]
 
@@ -176,24 +182,37 @@ def build_informational_agent_graph(
     handlers = _create_tool_handlers(rag_reader, knowledge_graph_reader)
     mcp_tools: list[MCPToolDefinition] = []
     mcp_names: set[str] = set()
-    mcp_discovered = False
+    mcp_discovery_lock = asyncio.Lock()
 
-    async def discover_mcp_tools() -> None:
-        nonlocal mcp_discovered
-        if mcp_discovered:
-            return
+    async def discover_mcp_tools() -> tuple[list[MCPToolDefinition], list[str]]:
+        nonlocal mcp_tools, mcp_names
         if mcp_client is None:
-            return
-        await mcp_client.connect()
-        discovered_tools = await mcp_client.list_tools()
-        mcp_tools.extend(discovered_tools)
-        mcp_names.update(
-            name for definition in mcp_tools if isinstance((name := definition.get("name")), str)
-        )
-        mcp_discovered = True
+            return [], []
+        async with mcp_discovery_lock:
+            await mcp_client.connect()
+            discovered_tools = await mcp_client.list_tools()
+            candidate_tools, candidate_names = _normalize_mcp_tool_definitions(discovered_tools)
+            mcp_tools = candidate_tools
+            mcp_names = set(candidate_names)
+            return deepcopy(mcp_tools), sorted(mcp_names)
 
     async def agent_node(state: AgentState) -> dict[str, Any]:
-        await discover_mcp_tools()
+        if state.get("mcp_tool_discovery_complete") is True:
+            stored_tools = state.get("mcp_tool_definitions")
+            stored_names = state.get("mcp_tool_names")
+            if not isinstance(stored_tools, list) or not isinstance(stored_names, list):
+                raise RuntimeError("The agent state contains an invalid MCP tool snapshot.")
+            if not all(isinstance(name, str) for name in stored_names):
+                raise RuntimeError("The agent state contains invalid MCP tool names.")
+            request_mcp_tools = deepcopy(stored_tools)
+            request_mcp_names = list(stored_names)
+        else:
+            request_mcp_tools, request_mcp_names = await discover_mcp_tools()
+        discovery_state = {
+            "mcp_tool_definitions": request_mcp_tools,
+            "mcp_tool_names": request_mcp_names,
+            "mcp_tool_discovery_complete": True,
+        }
         mcp_outcomes = state.get("mcp_action_outcomes")
         if (
             isinstance(mcp_outcomes, list)
@@ -201,6 +220,7 @@ def build_informational_agent_graph(
             and not state.get("informational_results")
         ):
             return {
+                **discovery_state,
                 "messages": state.get("messages", []),
                 "pending_tool_calls": [],
                 "response": _format_mcp_action_response(mcp_outcomes),
@@ -218,7 +238,7 @@ def build_informational_agent_graph(
         completion = await completions.create(
             model=model,
             messages=messages,
-            tools=[*_INFORMATIONAL_TOOLS, *(_mcp_tool_definitions(mcp_tools))],
+            tools=[*_INFORMATIONAL_TOOLS, *(_mcp_tool_definitions(request_mcp_tools))],
             tool_choice="auto",
         )
         choices = _field(completion, "choices")
@@ -248,6 +268,7 @@ def build_informational_agent_graph(
                 ],
             }
             return {
+                **discovery_state,
                 "messages": [*messages, assistant_message],
                 "pending_tool_calls": normalized_calls,
             }
@@ -257,6 +278,7 @@ def build_informational_agent_graph(
         if isinstance(mcp_outcomes, list) and mcp_outcomes:
             if not state.get("informational_results"):
                 return {
+                    **discovery_state,
                     "messages": messages,
                     "pending_tool_calls": [],
                     "response": _format_mcp_action_response(mcp_outcomes),
@@ -303,14 +325,26 @@ def build_informational_agent_graph(
                 sections.append(f"Action outcomes:\n{action_answer}")
             response = "\n\n".join(sections)
             return {
+                **discovery_state,
                 "messages": messages,
                 "pending_tool_calls": [],
                 "response": response,
             }
-        return {"messages": messages, "pending_tool_calls": [], "response": content}
+        return {
+            **discovery_state,
+            "messages": messages,
+            "pending_tool_calls": [],
+            "response": content,
+        }
 
     async def retrieval_node(state: AgentState) -> dict[str, Any]:
         messages = list(state.get("messages", []))
+        discovered_names = state.get("mcp_tool_names", [])
+        if not isinstance(discovered_names, list) or not all(
+            isinstance(name, str) for name in discovered_names
+        ):
+            raise RuntimeError("The agent state contains invalid MCP tool names.")
+        mcp_names = set(discovered_names)
         existing_outcomes = state.get("mcp_action_outcomes")
         mcp_action_outcomes: list[MCPActionOutcome] = (
             [dict(outcome) for outcome in existing_outcomes]
@@ -485,6 +519,54 @@ def _mcp_tool_definitions(
         for definition in definitions
         if isinstance(definition.get("name"), str)
     ]
+
+
+def _normalize_mcp_tool_definitions(
+    definitions: object,
+) -> tuple[list[MCPToolDefinition], list[str]]:
+    if not isinstance(definitions, list):
+        raise RuntimeError("The MCP client returned an invalid tool list.")
+
+    normalized: list[MCPToolDefinition] = []
+    names: list[str] = []
+    seen_names: set[str] = set()
+    for definition in definitions:
+        if not isinstance(definition, Mapping):
+            raise RuntimeError("The MCP client returned invalid tool metadata.")
+
+        name = definition.get("name")
+        description = definition.get("description", "")
+        input_schema = definition.get(
+            "inputSchema",
+            definition.get("input_schema", {"type": "object"}),
+        )
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name in seen_names
+            or not isinstance(description, str)
+            or not isinstance(input_schema, dict)
+            or input_schema.get("type") != "object"
+            or not all(isinstance(key, str) for key in input_schema)
+        ):
+            raise RuntimeError("The MCP client returned invalid tool metadata.")
+
+        try:
+            validators.validator_for(input_schema).check_schema(input_schema)
+        except SchemaError as error:
+            raise RuntimeError("The MCP client returned invalid tool metadata.") from error
+
+        normalized.append(
+            {
+                "name": name,
+                "description": description,
+                "inputSchema": deepcopy(input_schema),
+            }
+        )
+        names.append(name)
+        seen_names.add(name)
+
+    return normalized, names
 
 
 def _serialize_mcp_result(result: Mapping[str, object]) -> object:
