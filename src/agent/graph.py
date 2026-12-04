@@ -656,17 +656,7 @@ def _classify_mcp_action_result(
         "update_work_item_status": {"work_item_id", "new_status", "message"},
         "create_work_item": {"work_item_id", "title", "message"},
     }
-    fields = required_fields.get(tool_name)
-    if fields is None:
-        return {
-            **base,
-            "classification": "malformed",
-            "safe_message": (
-                f"MCP tool '{tool_name}' has no known action response contract; "
-                "the action outcome could not be confirmed."
-            ),
-            "structured_result": structured_result,
-        }
+    fields = required_fields.get(tool_name, {"message"})
 
     if not fields.issubset(structured_result):
         return {

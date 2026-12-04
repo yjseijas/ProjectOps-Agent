@@ -5,8 +5,14 @@ from json import dumps, loads
 from types import SimpleNamespace
 
 import pytest
+from mcp import ClientSession
+from mcp.server.lowlevel import Server
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import Tool
 
+from agent.graph import build_informational_agent_graph
 from agent.orchestrator import AgentOrchestrator
+from projectops_mcp.client import MCPToolDefinition, MCPToolResult
 from retrieval.adapters import GraphRecord, RetrievedDocument
 
 
@@ -177,6 +183,43 @@ class _FakeMCPClient:
         self.closed = True
 
 
+class _InProcessMCPClient:
+    def __init__(self, session: ClientSession) -> None:
+        self.session = session
+        self.connected = False
+        self.list_tools_calls = 0
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    async def connect(self) -> None:
+        self.connected = True
+
+    async def list_tools(self) -> list[MCPToolDefinition]:
+        self.list_tools_calls += 1
+        result = await self.session.list_tools()
+        return [
+            {
+                "name": tool.name,
+                "description": tool.description or "",
+                "inputSchema": tool.inputSchema,
+            }
+            for tool in result.tools
+        ]
+
+    async def call_tool(self, name: str, arguments: dict[str, object]) -> MCPToolResult:
+        self.calls.append((name, arguments))
+        result = await self.session.call_tool(name, arguments)
+        structured = getattr(result, "structuredContent", None)
+        if structured is None:
+            structured = getattr(result, "structured_content", None)
+        is_error = getattr(result, "isError", None)
+        if is_error is None:
+            is_error = getattr(result, "is_error", False)
+        return {
+            "structured_content": structured,
+            "is_error": bool(is_error),
+        }
+
+
 def _response(content: str | None = None, *tool_calls: object) -> object:
     return SimpleNamespace(
         choices=[
@@ -324,6 +367,86 @@ def test_llm_selects_mcp_action_and_returns_result(
         "update_work_item_status",
         "create_work_item",
     }
+
+
+@pytest.mark.asyncio
+async def test_new_mcp_tool_is_discovered_dispatched_and_confirmed_successfully() -> None:
+    tool_name = "add_work_item_comment"
+    description = "Add a comment to an existing Atlas work item."
+    input_schema: dict[str, object] = {
+        "type": "object",
+        "properties": {
+            "project_id": {"type": "string"},
+            "work_item_id": {"type": "string"},
+            "comment": {"type": "string"},
+        },
+        "required": ["project_id", "work_item_id", "comment"],
+        "additionalProperties": False,
+    }
+    arguments = {
+        "project_id": "atlas",
+        "work_item_id": "PBI-102",
+        "comment": "Reviewed the acceptance criteria.",
+    }
+    expected_message = "Comment added to PBI-102."
+    received_arguments: list[dict[str, object]] = []
+    server: Server = Server("ProjectOps test actions")
+
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        return [
+            Tool(
+                name=tool_name,
+                description=description,
+                inputSchema=input_schema,
+            )
+        ]
+
+    async def add_comment(arguments: dict[str, object]) -> dict[str, object]:
+        received_arguments.append(arguments)
+        return {"status": "success", "message": expected_message}
+
+    @server.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        if name != tool_name:
+            raise ValueError(f"Unknown test action tool: {name}")
+        return await add_comment(arguments)
+
+    llm = _FakeLLM(_response(None, _tool_call(tool_name, arguments, "comment-call")))
+    rag = _RAGReader()
+    knowledge_graph = _KnowledgeGraphReader()
+
+    async with create_connected_server_and_client_session(server) as session:
+        mcp = _InProcessMCPClient(session)
+        graph = build_informational_agent_graph(
+            llm_client=llm,
+            rag_reader=rag,
+            knowledge_graph_reader=knowledge_graph,
+            model="test-model",
+            mcp_client=mcp,
+        )
+        state = await graph.ainvoke({"user_input": "Add a comment to PBI-102."})
+
+    assert mcp.connected
+    assert mcp.list_tools_calls == 1
+    assert llm.requests[0]["tools"] is not None  # type: ignore[index]
+    assert llm.requests[0]["tool_choice"] == "auto"  # type: ignore[index]
+    llm_tools = llm.requests[0]["tools"]  # type: ignore[index]
+    discovered_tool = next(tool for tool in llm_tools if tool["function"]["name"] == tool_name)
+    assert discovered_tool == {
+        "type": "function",
+        "function": {
+            "name": tool_name,
+            "description": description,
+            "parameters": input_schema,
+        },
+    }
+    assert mcp.calls == [(tool_name, arguments)]
+    assert received_arguments == [arguments]
+    assert state["mcp_action_outcomes"][0]["classification"] == "success"
+    assert state["response"] == f"Success: {expected_message}"
+    assert rag.calls == []
+    assert knowledge_graph.calls == []
 
 
 @pytest.mark.parametrize(

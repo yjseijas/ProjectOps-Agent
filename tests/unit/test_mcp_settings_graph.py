@@ -134,6 +134,29 @@ def test_successful_action_shapes_are_confirmed(
     assert outcome["tool_name"] == tool_name
 
 
+@pytest.mark.parametrize(
+    ("structured_content", "is_error", "classification"),
+    [
+        ({"status": "success", "message": "Comment added."}, False, "success"),
+        ({"status": "success", "message": " "}, False, "malformed"),
+        ({"message": "Comment added."}, False, "malformed"),
+        ({"status": "failure", "message": "Work item not found."}, False, "application_failure"),
+        ({"status": "success", "message": "Comment added."}, True, "mcp_error"),
+    ],
+)
+def test_generic_mcp_result_requires_explicit_confirmation(
+    structured_content: dict[str, object],
+    is_error: bool,
+    classification: str,
+) -> None:
+    outcome = _classify_mcp_action_result(
+        "call-1",
+        "new_action_tool",
+        {"structured_content": structured_content, "is_error": is_error},
+    )
+    assert outcome["classification"] == classification
+
+
 def test_application_failure_is_not_success() -> None:
     outcome = _classify_mcp_action_result(
         "call-1",

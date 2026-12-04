@@ -95,7 +95,7 @@
 
 ### Tests for User Story 3
 
-- [ ] T027 [US3] Add an integration test proving that a newly added MCP tool, such as `add_work_item_comment`, can be discovered and invoked without modifying the agent's decision logic in `tests/integration/test_agent_routing.py`
+- [X] T027 [US3] Add an integration test proving that a newly added MCP tool, such as `add_work_item_comment`, can be discovered and invoked without modifying the agent's decision logic in `tests/integration/test_agent_routing.py`
 
 ### Implementation for User Story 3
 
