@@ -29,18 +29,23 @@ class _QdrantClient:
         self.points: list[object] = []
         self.query: dict[str, object] | None = None
         self.query_results = SimpleNamespace(points=[])
+        self.calls: list[str] = []
 
     async def collection_exists(self, collection_name: str) -> bool:
+        self.calls.append("collection_exists")
         return self.exists
 
     async def create_collection(self, **kwargs: object) -> None:
+        self.calls.append("create_collection")
         self.created_collection = kwargs
         self.exists = True
 
     async def upsert(self, *, points: list[object], **kwargs: object) -> None:
+        self.calls.append("upsert")
         self.points = points
 
     async def query_points(self, **kwargs: object) -> SimpleNamespace:
+        self.calls.append("query_points")
         self.query = kwargs
         return self.query_results
 
@@ -81,6 +86,7 @@ async def test_ingest_atlas_documents_embeds_and_upserts_seed_corpus() -> None:
         point.payload["id"]
         for point in qdrant.points  # type: ignore[attr-defined]
     ] == [document.id for document in ATLAS_DOCUMENTS]
+    assert qdrant.calls == ["collection_exists", "create_collection", "upsert"]
 
 
 @pytest.mark.asyncio
@@ -116,6 +122,7 @@ async def test_search_documents_embeds_query_and_returns_retrieved_document() ->
             "source": "atlas-deployment",
         }
     ]
+    assert qdrant.calls == ["query_points"]
 
 
 @pytest.mark.asyncio

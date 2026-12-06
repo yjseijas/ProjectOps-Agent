@@ -119,7 +119,7 @@
 ### Implementation for User Story 4
 
 - [X] T029 [P] [US4] Keep the UI passive and free of intent classification or action execution in `src/ui/interface.py`
-- [ ] T030 [US4] Enforce read-only retrieval boundaries and no-direct-write rules across `src/retrieval/adapters.py`, `src/retrieval/graph.py`, and `src/retrieval/rag.py`
+- [X] T030 [US4] Enforce read-only retrieval boundaries and no-direct-write rules across `src/retrieval/adapters.py`, `src/retrieval/graph.py`, and `src/retrieval/rag.py`
 - [ ] T031 [US4] Add integration tests verifying that retrieval components are read-only and that all state-changing operations are executed exclusively through MCP tools in `tests/integration/test_mcp_actions.py`
 
 **Checkpoint**: All user stories should now be independently functional and conform to the architectural boundaries.

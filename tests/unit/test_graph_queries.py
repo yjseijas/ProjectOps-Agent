@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import inspect
+import re
 
 import pytest
 
 from config.settings import Settings
 from retrieval.adapters import GraphRecord
 from retrieval.graph import Neo4jKnowledgeGraphReader
+
+_WRITE_CLAUSE = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE|REMOVE|CALL)\b", re.IGNORECASE)
 
 
 class _Result:
@@ -303,6 +306,45 @@ async def test_missing_project_and_work_item_return_none() -> None:
 
 
 @pytest.mark.asyncio
+async def test_all_retrieval_methods_use_only_read_queries() -> None:
+    reader, driver = _reader(
+        [
+            [
+                {
+                    "project": {"id": "atlas", "name": "Atlas"},
+                    "technology_ids": ["neo4j"],
+                    "document_ids": ["atlas-overview"],
+                    "work_item_ids": ["PBI-102"],
+                }
+            ],
+            [
+                {
+                    "work_item": {"id": "PBI-102", "title": "Upgrade Angular"},
+                    "project_ids": ["atlas"],
+                    "assignee_ids": [],
+                    "owner_ids": [],
+                    "dependency_ids": [],
+                }
+            ],
+            [
+                {
+                    "technology": {"id": "neo4j", "name": "Neo4j"},
+                    "project_ids": ["atlas"],
+                }
+            ],
+        ]
+    )
+
+    await reader.get_project("atlas")
+    await reader.get_work_item("PBI-102")
+    await reader.list_project_technologies("atlas")
+
+    assert len(driver.queries) == 3
+    for query, _, _ in driver.queries:
+        assert _WRITE_CLAUSE.search(query) is None
+
+
+@pytest.mark.asyncio
 async def test_reader_only_runs_parameterized_read_queries_and_closes_driver() -> None:
     reader, driver = _reader(
         [
@@ -323,9 +365,7 @@ async def test_reader_only_runs_parameterized_read_queries_and_closes_driver() -
     query, parameters, _ = driver.queries[0]
     assert "PBI-102" not in query
     assert parameters == {"work_item_id": "PBI-102' MATCH (n) DETACH DELETE n //"}
-    assert not any(
-        keyword in query.upper() for keyword in ("CREATE ", "MERGE ", "DELETE ", " SET ", "REMOVE ")
-    )
+    assert _WRITE_CLAUSE.search(query) is None
 
     await reader.close()
     assert driver.closed
