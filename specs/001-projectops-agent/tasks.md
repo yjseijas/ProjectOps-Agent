@@ -114,7 +114,7 @@
 
 ### Tests for User Story 4
 
-- [ ] T028 [P] [US4] Add tests verifying that the UI only forwards user messages to the agent and displays responses without performing intent classification or action execution in `tests/integration/test_agent_routing.py`
+- [X] T028 [P] [US4] Add tests verifying that the UI only forwards user messages to the agent and displays responses without performing intent classification or action execution in `tests/integration/test_agent_routing.py`
 
 ### Implementation for User Story 4
 

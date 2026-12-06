@@ -7,6 +7,7 @@ import pytest
 
 from agent.orchestrator import AgentOrchestrator
 from retrieval.adapters import GraphRecord, RetrievedDocument
+from ui.interface import run_cli
 
 
 class _FakeLLM:
@@ -258,3 +259,74 @@ def test_atlas_migration_question_uses_graph_and_rag_evidence(agent_factory) -> 
     assert migration_evidence["title"] == document["title"]
     assert migration_evidence["source"] == document["source"]
     assert migration_evidence["content"] == document["content"]
+
+
+class _RecordingUIAgent:
+    def __init__(self, response: str) -> None:
+        self.response = response
+        self.user_inputs: list[str] = []
+
+    def invoke(self, user_input: str) -> str:
+        self.user_inputs.append(user_input)
+        return self.response
+
+
+def _ui_input(*messages: str):
+    remaining = iter(messages)
+
+    def read_input(_: str) -> str:
+        try:
+            return next(remaining)
+        except StopIteration:
+            raise EOFError from None
+
+    return read_input
+
+
+def test_ui_forwards_user_message_unchanged_and_displays_agent_response() -> None:
+    user_message = "  Summarize the Atlas deployment requirements.  "
+    response = "Atlas requires Python 3.11 or newer."
+    agent = _RecordingUIAgent(response)
+    displayed: list[str] = []
+
+    run_cli(agent, input_fn=_ui_input(user_message), output_fn=displayed.append)
+
+    assert agent.user_inputs == [user_message]
+    assert displayed == [response]
+
+
+def test_ui_skips_empty_and_whitespace_only_messages() -> None:
+    agent = _RecordingUIAgent("Unexpected response")
+    displayed: list[str] = []
+
+    run_cli(agent, input_fn=_ui_input("", "   ", "\t\n"), output_fn=displayed.append)
+
+    assert agent.user_inputs == []
+    assert displayed == []
+
+
+def test_ui_forwards_action_like_message_without_performing_actions() -> None:
+    user_message = "Assign PBI-102 to Alice."
+    response = "I can help with that request."
+    agent = _RecordingUIAgent(response)
+    displayed: list[str] = []
+
+    run_cli(agent, input_fn=_ui_input(user_message), output_fn=displayed.append)
+
+    assert agent.user_inputs == [user_message]
+    assert displayed == [response]
+
+
+def test_ui_propagates_agent_errors_without_displaying_a_response() -> None:
+    expected_error = RuntimeError("agent unavailable")
+    displayed: list[str] = []
+
+    class _FailingAgent:
+        def invoke(self, user_input: str) -> str:
+            raise expected_error
+
+    with pytest.raises(RuntimeError) as raised:
+        run_cli(_FailingAgent(), input_fn=_ui_input("Hello"), output_fn=displayed.append)
+
+    assert raised.value is expected_error
+    assert displayed == []
