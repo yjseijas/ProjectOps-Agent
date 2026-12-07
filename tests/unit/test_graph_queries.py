@@ -305,6 +305,69 @@ async def test_missing_project_and_work_item_return_none() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "project",
+    [
+        {"name": "Atlas"},
+        {"id": 42, "name": "Atlas"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_project_rejects_node_without_string_id(
+    project: dict[str, object],
+) -> None:
+    reader, _ = _reader(
+        [
+            [
+                {
+                    "project": project,
+                    "technology_ids": [],
+                    "document_ids": [],
+                    "work_item_ids": [],
+                }
+            ]
+        ]
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="^Neo4j returned a Project node without a string id$",
+    ):
+        await reader.get_project("atlas")
+
+
+@pytest.mark.parametrize(
+    "technology_ids",
+    [
+        "angular",
+        ["angular", 42],
+        ("angular", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_project_rejects_invalid_relationship_ids(
+    technology_ids: object,
+) -> None:
+    reader, _ = _reader(
+        [
+            [
+                {
+                    "project": {"id": "atlas", "name": "Atlas"},
+                    "technology_ids": technology_ids,
+                    "document_ids": [],
+                    "work_item_ids": [],
+                }
+            ]
+        ]
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="^Neo4j returned invalid IDs for USES$",
+    ):
+        await reader.get_project("atlas")
+
+
 @pytest.mark.asyncio
 async def test_all_retrieval_methods_use_only_read_queries() -> None:
     reader, driver = _reader(

@@ -131,7 +131,7 @@
 **Purpose**: Final quality, validation, and demo readiness across the whole feature.
 
 - [X] T032 [P] Update release-facing documentation and architecture notes in `README.md` and `specs/001-projectops-agent/quickstart.md`
-- [ ] T033 [P] Add or expand unit coverage for retrieval edge cases in `tests/unit/test_rag_queries.py` and `tests/unit/test_graph_queries.py`
+- [X] T033 [P] Add or expand unit coverage for retrieval edge cases in `tests/unit/test_rag_queries.py` and `tests/unit/test_graph_queries.py`
 - [ ] T034 Run the Atlas validation scenarios from `specs/001-projectops-agent/quickstart.md` and confirm all informational and action flows pass
 - [ ] T035 Refine error handling, logging, and invalid-input guardrails across `src/agent/`, `src/retrieval/`, and `src/projectops_mcp/`
 - [ ] T036 Final integration verification that the Atlas demo respects the UI-passive, MCP-only action, and combined-retrieval constraints across the repository

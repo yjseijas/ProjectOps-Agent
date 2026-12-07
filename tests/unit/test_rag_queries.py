@@ -8,16 +8,18 @@ from retrieval.rag import QdrantRAGReader
 
 
 class _OpenAIEmbeddingClient:
-    def __init__(self) -> None:
+    def __init__(self, *, response_count: int | None = None) -> None:
         self.embeddings = self
         self.calls: list[dict[str, object]] = []
+        self.response_count = response_count
 
     async def create(self, *, model: str, input: list[str]) -> SimpleNamespace:
         self.calls.append({"model": model, "input": input})
+        response_count = len(input) if self.response_count is None else self.response_count
         return SimpleNamespace(
             data=[
                 SimpleNamespace(index=index, embedding=[float(index), 1.0])
-                for index, _ in enumerate(input)
+                for index in range(response_count)
             ]
         )
 
@@ -90,6 +92,33 @@ async def test_ingest_atlas_documents_embeds_and_upserts_seed_corpus() -> None:
 
 
 @pytest.mark.asyncio
+async def test_ingest_documents_with_empty_input_skips_embedding_and_qdrant() -> None:
+    reader, embeddings, qdrant = _reader()
+
+    assert await reader.ingest_documents([]) == 0
+
+    assert embeddings.calls == []
+    assert qdrant.calls == []
+
+
+@pytest.mark.asyncio
+async def test_ingest_documents_rejects_embedding_count_mismatch() -> None:
+    reader, embeddings, qdrant = _reader()
+    embeddings.response_count = len(ATLAS_DOCUMENTS) - 1
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            f"^OpenAI returned {len(ATLAS_DOCUMENTS) - 1} embeddings "
+            f"for {len(ATLAS_DOCUMENTS)} inputs$"
+        ),
+    ):
+        await reader.ingest_documents(ATLAS_DOCUMENTS)
+
+    assert qdrant.calls == []
+
+
+@pytest.mark.asyncio
 async def test_search_documents_embeds_query_and_returns_retrieved_document() -> None:
     reader, embeddings, qdrant = _reader()
     qdrant.query_results = SimpleNamespace(
@@ -125,6 +154,35 @@ async def test_search_documents_embeds_query_and_returns_retrieved_document() ->
     assert qdrant.calls == ["query_points"]
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {
+            "id": "atlas-deployment",
+            "title": "Atlas Deployment Guide",
+            "content": "Deployment instructions.",
+        },
+        {
+            "id": "atlas-deployment",
+            "title": 42,
+            "content": "Deployment instructions.",
+            "source": "atlas-deployment",
+        },
+    ],
+)
+@pytest.mark.asyncio
+async def test_search_documents_rejects_malformed_payloads(payload: object) -> None:
+    reader, _, qdrant = _reader()
+    qdrant.query_results = SimpleNamespace(points=[SimpleNamespace(payload=payload)])
+
+    with pytest.raises(
+        ValueError,
+        match="^Qdrant returned a document with an invalid payload$",
+    ):
+        await reader.search_documents("Atlas deployment")
+
+
 @pytest.mark.asyncio
 async def test_search_documents_rejects_nonpositive_limit() -> None:
     reader, embeddings, _ = _reader()
@@ -139,8 +197,9 @@ async def test_search_documents_rejects_nonpositive_limit() -> None:
 async def test_search_documents_defaults_to_five_results() -> None:
     reader, _, qdrant = _reader()
 
-    await reader.search_documents("Atlas deployment")
+    documents = await reader.search_documents("Atlas deployment")
 
+    assert documents == []
     assert qdrant.query is not None
     assert qdrant.query["limit"] == 5
 
